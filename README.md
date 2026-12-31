@@ -26,8 +26,15 @@ Click the Tampermonkey icon on any page for these commands:
 
 The first three switch back on from the same menu. Changing one reloads the page.
 
+## Rules it follows
+
+- If the page states a minimum time, such as "wait at least 30 seconds", WaitSkip leaves the timer and button alone. This check reads English text only.
+- It never changes the browser's date or clock, so timestamps the page sends to its server are real.
+
 ## Limits
 
+- Countdowns calculated from the clock are not sped up. WaitSkip tries to unlock the button instead, and the site may still refuse.
+- A page that counts its own timer ticks could send that count to its server. WaitSkip does not inspect or change requests.
 - Waits checked by the site's server still apply.
 - CAPTCHAs are left alone.
 - Timers in Web Workers are not sped up. WaitSkip tries to unlock the button instead, and the site may still refuse.

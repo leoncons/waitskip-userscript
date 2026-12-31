@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WaitSkip
 // @namespace    waitskip
-// @version      1.0.0
+// @version      1.1.0
 // @description  Fast-forwards client-side download/link countdowns and rings the real download button on pages with decoys. No account, limits or tracking.
 // @match        *://*/*
 // @run-at       document-start
@@ -20,6 +20,11 @@
  *   4. skipper  - warps the clock so the page's own code finishes its wait.
  *                 If that fails, unlocks the button directly.
  *   5. finder   - rings the likeliest real download button when decoys exist.
+ *
+ * Two rules hold everywhere:
+ *   - A page that states a minimum time is left alone: no warp, no unlock.
+ *   - Date, performance.now and frame timestamps are never changed, so any clock
+ *     value the page sends to its server is the real one.
  *
  * Limits: waits checked on the server, CAPTCHAs, and timers inside Web Workers
  * are not skipped.
@@ -59,6 +64,7 @@
       () => save('finder', !settings.finder));
     if (active) {
       GM_registerMenuCommand('Fast-forward this page 60 seconds', () => {
+        if (statesMinimum()) { toast(MINIMUM_NOTE); return; }
         clock.warp(60);
         later(() => clock.stop(), 2000);
         toast('Fast-forwarded 60 seconds');
@@ -71,8 +77,6 @@
   // Native references. The script's own timing never goes through the wrappers.
   const nativeTimeout = page.setTimeout.bind(page);
   const nativeClear = page.clearTimeout.bind(page);
-  const RealDate = page.Date;
-  const realNow = RealDate.now.bind(RealDate);
   const realPerf = page.performance.now.bind(page.performance);
 
   const later = (fn, ms) => nativeTimeout(fn, ms);
@@ -83,7 +87,6 @@
     let speed = 1;
     let mark = realPerf();        // real time of the last speed change
     let gained = 0;               // virtual ms ahead of real time at `mark`
-    let datesPatched = false;
     let guard = 0;
 
     const ahead = () => gained + (realPerf() - mark) * (speed - 1);
@@ -129,21 +132,6 @@
     page.clearTimeout = function clearTimeout(id) { cancel(id); };
     page.clearInterval = function clearInterval(id) { cancel(id); };
 
-    // Date, performance.now and frame timestamps stay native until the first warp.
-    function patchDates() {
-      if (datesPatched) return;
-      datesPatched = true;
-      const now = () => Math.floor(realNow() + ahead());
-      page.Date = new Proxy(RealDate, {
-        construct: (target, args, self) => Reflect.construct(target, args.length ? args : [now()], self),
-        apply: () => new RealDate(now()).toString(),
-        get: (target, key) => (key === 'now' ? now : Reflect.get(target, key)),
-      });
-      page.performance.now = () => virtual();
-      const nativeFrame = page.requestAnimationFrame.bind(page);
-      page.requestAnimationFrame = (fn) => nativeFrame((stamp) => fn(stamp + ahead()));
-    }
-
     function setSpeed(next) {
       gained = ahead();
       mark = realPerf();
@@ -155,9 +143,8 @@
     }
 
     return {
-      /** Runs about `seconds` of page time in roughly one second. */
+      /** Runs about `seconds` of page timers in roughly one second. Dates stay real. */
       warp(seconds) {
-        patchDates();
         setSpeed(Math.min(400, Math.max(8, Math.ceil(seconds / 1.2))));
         nativeClear(guard);
         guard = later(() => this.stop(), MAX_WARP_MS);
@@ -231,6 +218,21 @@
   ].join('|'), 'i');
   const PROMO_TIMER = /\b(offer|sale|deal|discount|coupon|ends (in|soon|today)|hurry|limited time|in stock|launch|starts in|webinar|giveaway|days?|hours?)\b|% ?off/i;
   const MEDIA = 'video, audio, [class*="player" i]';
+
+  const DURATION = '\\d+\\s*-?\\s*(?:s|secs?|seconds?|m|mins?|minutes?)\\b';
+  const MINIMUM = new RegExp([
+    `\\b(?:at least|minimum(?: of)?|min\\.?|no less than|not less than)\\s*:?\\s*${DURATION}`,
+    `\\bminimum\\s+(?:\\w+\\s+)?(?:time|wait\\w*|duration|delay|stay|visit)\\b`,
+    `${DURATION}\\s*(?:\\(?min(?:imum)?\\b|or more|or longer)`,
+    `\\b(?:must|required to|need to|have to)\\s+(?:wait|stay|remain|spend|view|watch|read)\\b[^.!?\\n]{0,40}?${DURATION}`,
+  ].join('|'), 'i');
+  const MINIMUM_NOTE = 'the page sets a required wait, so its timer was left alone';
+
+  /** True when the visible text of this frame or the top page states a minimum time. */
+  function statesMinimum() {
+    const pages = isTop ? [document] : [document, window.top.document];
+    return pages.some((doc) => !!doc.body && MINIMUM.test(doc.body.innerText));
+  }
 
   /** null = leave this timer alone. Otherwise says how clearly it is a wait. */
   function judge(el) {
@@ -350,6 +352,7 @@
     const gate = findGate(track.el);
     if (!gate && !verdict.clear) return;               // a button may still appear
     if (track.up && !verdict.waiting) return;
+    if (statesMinimum()) { track.done = true; toast(MINIMUM_NOTE); return; }
 
     busy = true;
     track.done = true;
