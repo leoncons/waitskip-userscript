@@ -1,1 +1,34 @@
-# waitskip
+# WaitSkip
+
+A Tampermonkey userscript. It fast-forwards client-side download countdowns and marks the likely real download button on pages with decoys.
+
+## Install
+
+1. Install [Tampermonkey](https://www.tampermonkey.net/) in your browser.
+2. In Chrome or Edge, open the extensions page, then Tampermonkey's **Details**. Turn on **Allow User Scripts**. Older versions need **Developer mode** instead.
+3. Open [`waitskip.user.js`](waitskip.user.js) and copy the whole file.
+4. Click the Tampermonkey icon, then **Create a new script**.
+5. Replace the template with the copied code and save (Ctrl+S or Cmd+S).
+6. Reload any download page that was already open.
+
+To update, paste the new version over the old one and save.
+
+## Use
+
+WaitSkip runs by itself. A small message appears when it skips a timer.
+
+Click the Tampermonkey icon on any page for these commands:
+
+- **Turn off everywhere**
+- **Turn off for this site**
+- **Hide download finder**
+- **Fast-forward this page 60 seconds**, for timers it missed
+
+The first three switch back on from the same menu. Changing one reloads the page.
+
+## Limits
+
+- Waits checked by the site's server still apply.
+- CAPTCHAs are left alone.
+- Timers in Web Workers are not sped up. WaitSkip tries to unlock the button instead, and the site may still refuse.
+- Login code, session, checkout, exam and sale timers are ignored on purpose.
