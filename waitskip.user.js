@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WaitSkip
 // @namespace    waitskip
-// @version      1.1.0
+// @version      1.2.0
 // @description  Fast-forwards client-side download/link countdowns and rings the real download button on pages with decoys. No account, limits or tracking.
 // @match        *://*/*
 // @run-at       document-start
@@ -26,32 +26,49 @@
  *   - Date, performance.now and frame timestamps are never changed, so any clock
  *     value the page sends to its server is the real one.
  *
+ * Frames: one instance runs per frame. Instances ask each other for page context
+ * with postMessage, so a timer, its text and its button may sit in different frames.
+ *
  * Limits: waits checked on the server, CAPTCHAs, and timers inside Web Workers
  * are not skipped.
  */
 (function () {
-  'use strict';
+'use strict';
 
-  const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+const clocks = new WeakMap();      // window -> clock, shared with adopted frames
+const adopted = new WeakSet();     // documents that already have an instance
 
-  // Only the top page and same-origin frames. Ad and widget frames are ignored.
+start(window, typeof unsafeWindow === 'undefined' ? window : unsafeWindow);
+
+/** Runs one instance. Frames without their own URL are started by their parent. */
+function start(window, page) {
+  const { document, location } = window;
+  const getComputedStyle = window.getComputedStyle.bind(window);
+  adopted.add(document);
+
+  // Ads, CAPTCHAs, sign-in, payment and video embeds are never touched.
+  const AD_HOST = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|taboola\.com|outbrain\.com|mgid\.com|propellerads\.com|popads\.net|exoclick\.com|adsterra\.com|adf\.ly|linkvertise\.com|ouo\.io|shorte\.st)$/i;
+  const EMBED_HOST = /(^|\.)(google\.com|recaptcha\.net|hcaptcha\.com|challenges\.cloudflare\.com|arkoselabs\.com|funcaptcha\.com|stripe\.com|paypal\.com|braintreegateway\.com|adyen\.com|youtube(-nocookie)?\.com|vimeo\.com|facebook\.com|twitter\.com|x\.com|disqus\.com)$/i;
   const isTop = window.top === window;
-  if (!isTop) {
-    try {
-      if (window.top.location.origin !== location.origin) return;
-    } catch (_) {
-      return;
-    }
+  const host = location.hostname || new URL(document.baseURI, 'http://unknown.invalid').hostname;
+  if (!isTop && (AD_HOST.test(host) || EMBED_HOST.test(host))) return;
+
+  /** Host in the address bar, when the browser reveals it to a frame. */
+  function topHost() {
+    if (isTop) return host;
+    try { return window.top.location.hostname; } catch (_) { /* cross-origin */ }
+    const chain = location.ancestorOrigins;
+    const url = chain && chain.length ? chain[chain.length - 1] : document.referrer;
+    try { return new URL(url).hostname; } catch (_) { return ''; }
   }
 
   // ---------------------------------------------------------------- settings
-  const host = location.hostname;
   const settings = {
     enabled: GM_getValue('enabled', true),
     finder: GM_getValue('finder', true),
     offHosts: GM_getValue('offHosts', []),
   };
-  const offHere = settings.offHosts.includes(host);
+  const offHere = [host, topHost()].some((name) => settings.offHosts.includes(name));
   const active = settings.enabled && !offHere;
 
   if (isTop) {
@@ -64,10 +81,10 @@
       () => save('finder', !settings.finder));
     if (active) {
       GM_registerMenuCommand('Fast-forward this page 60 seconds', () => {
-        if (statesMinimum()) { toast(MINIMUM_NOTE); return; }
-        clock.warp(60);
-        later(() => clock.stop(), 2000);
-        toast('Fast-forwarded 60 seconds');
+        askFrames().then((around) => {
+          if (statesMinimum() || around.minimum) { toast('minimum'); return; }
+          warpAllFrames();
+        });
       });
     }
   }
@@ -81,7 +98,7 @@
 
   const later = (fn, ms) => nativeTimeout(fn, ms);
 
-  const clock = (() => {
+  const clock = clocks.get(window) || (() => {
     const MAX_WARP_MS = 12000;
     const jobs = new Map();       // id the page holds -> job
     let speed = 1;
@@ -155,6 +172,7 @@
       },
     };
   })();
+  clocks.set(window, clock);
 
   // --------------------------------------------------------------- utilities
   const CONTROLS = 'a, button, input[type="submit"], input[type="button"], [role="button"]';
@@ -192,7 +210,16 @@
 
   let toastBox = null;
   let toastHide = 0;
-  function toast(message) {
+  const NOTES = {
+    skipped: 'timer skipped',
+    unlocked: 'button unlocked, but this site may still refuse',
+    minimum: 'the page sets a required wait, so its timer was left alone',
+    manual: 'fast-forwarded 60 seconds',
+  };
+  /** Shows a note in the top page, where a small frame cannot clip it. */
+  function toast(note) {
+    if (!Object.hasOwn(NOTES, note)) return;
+    if (!isTop) { window.top.postMessage({ waitskip: 'note', note }, '*'); return; }
     if (!toastBox) {
       toastBox = document.createElement('div');
       toastBox.setAttribute(MARK, '');
@@ -200,7 +227,7 @@
         + 'border-radius:8px;background:#12343b;color:#fff;font:600 13px/1.4 system-ui,sans-serif;'
         + 'box-shadow:0 4px 16px rgba(0,0,0,.35);pointer-events:none';
     }
-    toastBox.textContent = `WaitSkip: ${message}`;
+    toastBox.textContent = `WaitSkip: ${NOTES[note]}`;
     document.documentElement.appendChild(toastBox);
     nativeClear(toastHide);
     toastHide = later(() => toastBox.remove(), 4000);
@@ -226,12 +253,9 @@
     `${DURATION}\\s*(?:\\(?min(?:imum)?\\b|or more|or longer)`,
     `\\b(?:must|required to|need to|have to)\\s+(?:wait|stay|remain|spend|view|watch|read)\\b[^.!?\\n]{0,40}?${DURATION}`,
   ].join('|'), 'i');
-  const MINIMUM_NOTE = 'the page sets a required wait, so its timer was left alone';
-
-  /** True when the visible text of this frame or the top page states a minimum time. */
+  /** True when this frame's visible text states a minimum time. */
   function statesMinimum() {
-    const pages = isTop ? [document] : [document, window.top.document];
-    return pages.some((doc) => !!doc.body && MINIMUM.test(doc.body.innerText));
+    return !!document.body && MINIMUM.test(document.body.innerText);
   }
 
   /** null = leave this timer alone. Otherwise says how clearly it is a wait. */
@@ -286,6 +310,14 @@
     return false;
   }
 
+  function isLockedAction(el, scope) {
+    if (isOurs(el)) return false;
+    const label = labelOf(el);
+    if (!ACTION.test(label) || SITE_TIMER.test(label)) return false;
+    const lock = lockOf(el, scope);
+    return !!lock && (lock === 'disabled' || !inPageChrome(el, scope)) && !waitsForInput(el);
+  }
+
   /** Nearest locked action button around the timer. */
   function findGate(timerEl) {
     const own = timerEl.closest(CONTROLS);
@@ -295,13 +327,7 @@
     for (let level = 0; scope && scope !== document.documentElement && level < 6; level++, scope = scope.parentElement) {
       const controls = scope.querySelectorAll(CONTROLS);
       if (controls.length > 120) return null;
-      const locked = [...controls].filter((el) => {
-        if (isOurs(el)) return false;
-        const label = labelOf(el);
-        if (!ACTION.test(label) || SITE_TIMER.test(label)) return false;
-        const lock = lockOf(el, scope);
-        return lock && (lock === 'disabled' || !inPageChrome(el, scope)) && !waitsForInput(el);
-      });
+      const locked = [...controls].filter((el) => isLockedAction(el, scope));
       if (locked.length) {
         return { el: locked.find((el) => /download|link/i.test(labelOf(el))) || locked[0], scope };
       }
@@ -332,6 +358,115 @@
     return !lockOf(el, scope);
   }
 
+  // ------------------------------------------------------------------ frames
+  const REPLY_MS = 400;
+  let warpToken = GM_getValue('warpToken', '');   // last token seen, so none is replayed
+  let asks = 0;
+
+  function otherFrames() {
+    const list = [];
+    const visit = (win) => {
+      if (list.length > 60) return;
+      list.push(win);
+      for (let i = 0; i < win.length; i++) visit(win[i]);
+    };
+    visit(window.top);
+    return list.filter((win) => win !== window);
+  }
+
+  /** Collects what the other frames know about the wait. Resolves at once without frames. */
+  function askFrames() {
+    const found = { minimum: false, captcha: false, gate: false, blocked: false, waiting: false, clear: false };
+    const others = otherFrames();
+    if (!others.length) return Promise.resolve(found);
+    const id = `${realPerf()}-${++asks}`;
+    return new Promise((resolve) => {
+      const collect = (event) => {
+        const data = event.data;
+        if (!data || data.waitskip !== 'reply' || data.id !== id) return;
+        for (const key of Object.keys(found)) found[key] = found[key] || data[key] === true;
+      };
+      window.addEventListener('message', collect);
+      others.forEach((win) => win.postMessage({ waitskip: 'ask', id }, '*'));
+      later(() => { window.removeEventListener('message', collect); resolve(found); }, REPLY_MS);
+    });
+  }
+
+  /** What this frame says about a timer running in the `source` frame. */
+  function describeFor(source) {
+    const reply = {
+      minimum: statesMinimum(),
+      captcha: !!document.querySelector(CAPTCHA),
+      gate: [...document.querySelectorAll(CONTROLS)].slice(0, 300).some((el) => isLockedAction(el, null)),
+    };
+    // If the timer's frame sits inside this page, judge the text around it.
+    let child = source;
+    while (child !== window.top && child.parent !== window) child = child.parent;
+    const holder = child.parent === window && child !== window
+      && [...document.querySelectorAll('iframe, frame, object, embed')].find((el) => el.contentWindow === child);
+    if (holder) {
+      const verdict = judge(holder);
+      Object.assign(reply, verdict || { blocked: true });
+    }
+    return reply;
+  }
+
+  /** Manual fast-forward. The stored token proves to other frames that the menu was used. */
+  function warpAllFrames() {
+    const token = [...window.crypto.getRandomValues(new Uint32Array(4))].join('-');
+    GM_setValue('warpToken', token);
+    otherFrames().forEach((win) => win.postMessage({ waitskip: 'warp', token }, '*'));
+    warpToken = token;
+    warpMinute();
+    later(() => GM_setValue('warpToken', ''), 3000);
+    toast('manual');
+  }
+
+  function warpMinute() {
+    clock.warp(60);
+    later(() => clock.stop(), 2000);
+  }
+
+  // Script storage reaches other frames with a delay, so check a few times.
+  function acceptWarp(token, tries) {
+    if (typeof token !== 'string' || !token || token === warpToken) return;
+    if (GM_getValue('warpToken', '') === token) {
+      warpToken = token;
+      warpMinute();
+    } else if (tries > 0) {
+      later(() => acceptWarp(token, tries - 1), 200);
+    }
+  }
+
+  window.addEventListener('message', (event) => {
+    // A frame can swap its document and keep its window. The newer instance answers.
+    if (window.document !== document) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object' || !data.waitskip) return;
+    if (data.waitskip !== 'reply') event.stopImmediatePropagation();
+    if (data.waitskip === 'ask' && event.source) {
+      event.source.postMessage({ waitskip: 'reply', id: data.id, ...describeFor(event.source) }, '*');
+    } else if (data.waitskip === 'warp') {
+      acceptWarp(data.token, 8);
+    } else if (data.waitskip === 'note' && isTop) {
+      toast(data.note);
+    }
+  }, true);
+
+  // about:blank, srcdoc and blob frames have no URL to match, so start them from here.
+  function adoptFrames() {
+    for (const el of document.querySelectorAll('iframe, frame')) {
+      if (/^https?:/i.test(el.src)) continue;
+      let doc = null;
+      try { doc = el.contentDocument; } catch (_) { /* cross-origin */ }
+      if (doc && doc.defaultView && !/^https?:/.test(doc.URL) && !adopted.has(doc)) start(doc.defaultView, doc.defaultView);
+    }
+  }
+  function adoptSoon() {
+    // The empty first document is replaced shortly after insertion.
+    [0, 50, 250, 1000].forEach((ms) => (ms ? later(adoptFrames, ms) : adoptFrames()));
+  }
+
   // ----------------------------------------------------------------- skipper
   const MAX_WAIT = 900;          // seconds; anything longer is not a download wait
   const MAX_SKIPS = 8;           // per page load
@@ -350,10 +485,30 @@
     if (!verdict) { track.done = true; return; }
 
     const gate = findGate(track.el);
-    if (!gate && !verdict.clear) return;               // a button may still appear
-    if (track.up && !verdict.waiting) return;
-    if (statesMinimum()) { track.done = true; toast(MINIMUM_NOTE); return; }
+    if (track.up && !verdict.waiting && isTop) return;
+    if (statesMinimum()) { track.done = true; toast('minimum'); return; }
 
+    // Without a button or clear text here, other frames may explain the timer.
+    const unsure = !gate && !verdict.clear;
+    if (unsure) {
+      if (track.asked >= 6 || realPerf() - (track.askedAt || -9999) < 1500) return;
+      track.asked = (track.asked || 0) + 1;
+      track.askedAt = realPerf();
+    }
+    busy = true;
+    askFrames().then((around) => {
+      busy = false;
+      if (track.done) return;
+      if (around.minimum) { track.done = true; toast('minimum'); return; }
+      if (!verdict.waiting && around.blocked) { track.done = true; return; }
+      const waiting = verdict.waiting || around.waiting;
+      if (track.up && !waiting) return;
+      if (unsure && !around.clear && !(waiting && around.gate)) return;   // a button may still appear
+      fastForward(track, gate, secondsLeft, around.captcha);
+    });
+  }
+
+  function fastForward(track, gate, secondsLeft, captchaElsewhere) {
     busy = true;
     track.done = true;
     skips++;
@@ -370,13 +525,13 @@
     const check = () => {
       const over = finished(track);
       const open = gate && (gate.el.isConnected ? !lockOf(gate.el, gate.scope) : over);
-      if (gate ? open : over) { end('timer skipped'); return; }
+      if (gate ? open : over) { end('skipped'); return; }
       // Countdown done, button still locked: the page may be fetching its link.
       if (over && !slowed) { slowed = true; clock.stop(); }
       if (realPerf() < deadline) { later(check, 120); return; }
       // Progress can be real work, so only countdown buttons are forced open.
-      const forced = gate && !track.up && gate.el.isConnected && unlock(gate);
-      end(forced ? 'button unlocked, but this site may still refuse' : '');
+      const forced = gate && !captchaElsewhere && !track.up && gate.el.isConnected && unlock(gate);
+      end(forced ? 'unlocked' : '');
     };
     later(check, 120);
   }
@@ -504,6 +659,7 @@
       else readText(el);
     }
     if (relevant) finder.queue(700);
+    if (records.some((record) => [...record.addedNodes].some((n) => n.nodeType === 1 && (/^I?FRAME$/.test(n.tagName) || n.querySelector('iframe, frame'))))) adoptSoon();
   });
   function watch() {
     observer.observe(document, {
@@ -518,7 +674,6 @@
     const SAYS_DOWNLOAD = /download|get (the |your )?(file|link)|descargar|t[ée]l[ée]charger|herunterladen|baixar|scarica/i;
     const BAIT = /sponsor|advert|survey|claim your|congratulations|play now|watch now|\bvpn\b|driver update|cleaner|subscribe/i;
     const AD_BOX = /(^|[\s_-])(ads?|advert\w*|adsbygoogle|sponsor\w*|banner|promo\w*|taboola|outbrain)([\s_-]|$)/i;
-    const AD_HOST = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|taboola\.com|outbrain\.com|mgid\.com|propellerads\.com|popads\.net|exoclick\.com|adsterra\.com|adf\.ly|linkvertise\.com|ouo\.io|shorte\.st)$/i;
     const TRACKED = /[?&](utm_\w+|aff\w*|clickid|subid|zoneid|offer_id)=/i;
     const MAX_RUNS = 60;
 
@@ -539,7 +694,7 @@
       const label = labelOf(el);
       let url = null;
       if (el.tagName === 'A' && el.getAttribute('href')) {
-        try { url = new URL(el.getAttribute('href'), location.href); } catch (_) { /* malformed link */ }
+        try { url = new URL(el.getAttribute('href'), document.baseURI); } catch (_) { /* malformed link */ }
       }
       const file = !!url && FILE.test(url.pathname);
       const direct = file || el.hasAttribute('download');
@@ -616,4 +771,13 @@
 
   watch();
   document.addEventListener('DOMContentLoaded', () => finder.queue(800));
+  document.addEventListener('load', (event) => {
+    if (event.target && /^I?FRAME$/.test(event.target.tagName)) adoptFrames();
+  }, true);
+  if (document.readyState !== 'loading') {
+    finder.queue(800);
+    if (document.body) document.querySelectorAll('body *').forEach((el) => el.childElementCount || readText(el));
+  }
+  adoptFrames();
+}
 })();
